@@ -1,0 +1,2243 @@
+// Persian Event Bot — Cloudflare Worker (COMPLETELY FIXED VERSION)
+// ENV: BOT_TOKEN, WEBHOOK_SECRET, ADMIN_IDS
+// D1 binding: DB
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname !== `/${env.WEBHOOK_SECRET}`) return new Response("Not found", { status: 404 });
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+    try {
+      await ensureSchema(env);
+      await cleanupOld(env);
+
+      const update = await request.json();
+      if (update.message) await onMessage(update.message, env);
+      else if (update.callback_query) await onCallback(update.callback_query, env);
+
+      return new Response("OK");
+    } catch (e) {
+      console.error('Error:', e);
+      return new Response("Error: " + (e?.message ?? e), { status: 200 });
+    }
+  },
+
+  async scheduled(_event, env) {
+    await ensureSchema(env);
+    await cleanupOld(env);
+  }
+};
+
+/* ================== Core utilities ================== */
+function getAdmins(env) {
+  const raw = (env.ADMIN_IDS || env.ADMIN_ID || "").toString();
+  return raw.split(",").map(s => s.trim()).filter(Boolean);
+}
+
+async function tg(env, method, params) {
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(params)
+  });
+  try { return await r.json(); } catch { return { ok: r.ok }; }
+}
+
+function htmlEscape(s) {
+  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function toFaNum(s) {
+  const map = "۰۱۲۳۴۵۶۷۸۹";
+  return String(s).replace(/\d/g, d => map[d]);
+}
+
+function toEnglishDigits(s) {
+  return (s || "")
+    .replace(/[۰-۹]/g, d => "۰۱۲۳۴۵۶۷۸۹".indexOf(d))
+    .replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
+}
+
+function normalizeText(s) {
+  return toEnglishDigits(String(s || ""))
+    .replace(/\r/g, "")
+    .replace(/\u200f|\u202a|\u202b|\u202c|\u202d/g, "") // bidi cleanup
+    .replace(/\u200c/g, "‌") // normalize ZWNJ
+    .replace(/\s+\n/g, "\n")
+    .replace(/\n\s+/g, "\n")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function iso(y, m, d) {
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function weekdayName(wd) {
+  return ({ 0: "یکشنبه", 1: "دوشنبه", 2: "سه‌شنبه", 3: "چهارشنبه", 4: "پنجشنبه", 5: "جمعه", 6: "شنبه" })[wd] || "";
+}
+
+function djb2Hash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) {
+    h = ((h << 5) + h) + str.charCodeAt(i);
+    h |= 0;
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/* ================== Admin texts & keyboards ================== */
+function adminStartText() {
+  return [
+    "سلام به ادمین محترم جارچی‌باشی؛ خوبی عزیز؟",
+    "ما از این‌که شما کنار ما هستید بسیار خوشحالیم.",
+    "برنامه‌ها را فوروارد کن تا لیست را برایت آماده کنم.",
+    "برای مشاهدهٔ فهرست رویدادها، دکمهٔ زیر را بزن."
+  ].join("\n");
+}
+
+function adminKeyboardEntry() {
+  return { 
+    inline_keyboard: [
+      [
+        { text: "📚 برنامه‌های ثبت‌شده", callback_data: "CMD_LIST" },
+        { text: "✏️ ویرایش رویداد", callback_data: "CMD_EDIT" }
+      ],
+      [{ text: "🗑️ پاک کردن حافظه ربات", callback_data: "CLEAR_MEMORY" }]
+    ] 
+  };
+}
+
+function adminKeyboardGrouping() {
+  return {
+    inline_keyboard: [
+      [{ text: "🗓 به تفکیک روز", callback_data: "LIST_BY_DAY" }],
+      [{ text: "👥 به تفکیک برگزارکننده", callback_data: "LIST_BY_ORG" }]
+    ]
+  };
+}
+
+
+function adminKeyboardEditScope() {
+  return {
+    inline_keyboard: [
+      [{ text: "🗓 به تفکیک روز", callback_data: "EDIT_BY_DAY" }],
+      [{ text: "👥 به تفکیک برگزارکننده", callback_data: "EDIT_BY_ORG" }],
+      [{ text: "⬅️ بازگشت به منوی اصلی", callback_data: "BACK_TO_ADMIN" }]
+    ]
+  };
+}
+
+/* ================== Seen cache ================== */
+async function isSeen(env, chatId, msgId) {
+  try {
+    const r = await env.DB.prepare(`SELECT 1 FROM seen WHERE chat_id=? AND message_id=?`).bind(chatId, msgId).all();
+    return (r.results || r || []).length > 0;
+  } catch { return false; }
+}
+
+async function markSeen(env, chatId, msgId) {
+  try {
+    await env.DB.prepare(`INSERT OR IGNORE INTO seen (chat_id,message_id) VALUES (?,?)`).bind(chatId, msgId).run();
+  } catch { }
+}
+
+/* ================== IMPROVED Title extraction ================== */
+function stripLinksTags(s) {
+  return (s || "")
+    // Remove URLs
+    .replace(/\(?https?:\/\/\S+\)?/g, " ")
+    .replace(/www\.\S+/g, " ")
+    .replace(/t\.me\/\S+/g, " ")
+    .replace(/forms\.gle\/\S+/g, " ")
+    .replace(/bit\.ly\/\S+/g, " ")
+    .replace(/tinyurl\.com\/\S+/g, " ")
+    
+    // Remove mentions and hashtags
+    .replace(/@[A-Za-z0-9_]+/g, " ")
+    .replace(/[#＃][^\s]+/g, " ")
+    
+    // Remove phone numbers
+    .replace(/\d{4,}/g, " ")
+    
+    // Remove QR code references
+    .replace(/QR\s*code/gi, " ")
+    .replace(/کد\s*QR/gi, " ")
+    
+    // Remove common social media terms
+    .replace(/(لایک|فالو|اشتراک|مشترک)/gi, " ")
+    
+    // Clean up spaces
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function isMetaLine(line) {
+  const metaPatterns = [
+    /^(📅|🗓|⏰|🕒|🕘|⏱️|📍|🕌|🏢|🏫|🎤|🎙|🗣|👤)/,
+    /^(مدرس|سخنران|میهمان|زمان|تاریخ|ساعت|مکان|محل|آدرس|لوکیشن)/,
+    /^(هزینه|ثبت ?نام|لینک|آیدی|کانال|گواهی|تلفن)/,
+    /(برگزار\s*می‌کند|برگزارکننده|با\s*همکاری|توسط)/
+  ];
+  return metaPatterns.some(pattern => pattern.test(line));
+}
+
+function isPrayerOrZekr(line) {
+  const normalized = (line || '').trim();
+
+  if (!normalized) return false;
+  if (/﷽/.test(normalized) || /^بسم\s*الله/i.test(normalized)) return true;
+
+  // Only consider pure prayer/zekr lines, not event announcements with religious content
+  const purePrayerPatterns = [
+    /^صَلِ\s*عَلی\s*مُحَمَد/i,
+    /^درود\s+فرست\s+بر\s+محمَد/i,
+    /^اللهم\s+صَل/i,
+    /^یاحسین\s*$/i,
+    /^یامهدی\s*$/i,
+    /^السلام\s+علیک\s+یاحسین/i
+  ];
+  
+  // Check if it's a pure prayer line
+  if (purePrayerPatterns.some(pattern => pattern.test(normalized))) {
+    return true;
+  }
+  
+  // If it contains religious content but also event information, don't filter it
+  const hasEventContent = /(برنامه|رویداد|مراسم|جلسه|ولادت|جشن|عید|هیئت|مسجد|دانشگاه|ساعت|زمان|مکان)/i.test(normalized);
+  if (hasEventContent) {
+    return false;
+  }
+  
+  return false;
+}
+
+
+const TITLE_IMPORTED_SECTIONS = [
+  /(?:جلسه|کارگاه|همایش|نشست|سمینار|دوره)\s+(?:\d+\s*)?(?:اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم|یازدهم|دوازدهم|\d+)/,
+  /\d+\s*\|/,
+  /جلسه\s*\d+/
+];
+
+function normalizeTitleLine(line) {
+  return stripLeadingDecor(line || '')
+    .replace(/^[:：\-]+/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isLikelyTitleLine(line) {
+  const cleaned = normalizeTitleLine(line);
+  if (!cleaned) return false;
+  if (cleaned.length > 140) return false;
+  if (/^[#]|@|https?:\/\//.test(cleaned)) return false;
+  if (/^روابط\s+عمومی$/.test(cleaned)) return false;
+  return true;
+}
+
+function selectBestTitle(candidates) {
+  if (!candidates.length) return '';
+  candidates.sort((a, b) => b.score - a.score || a.rank - b.rank);
+  return candidates[0].value || '';
+}
+
+function splitTitleSections(lines) {
+  const sections = [];
+  let current = [];
+  for (const line of lines) {
+    const cleaned = normalizeTitleLine(line);
+    if (!cleaned) {
+      if (current.length) {
+        sections.push(current);
+        current = [];
+      }
+      continue;
+    }
+    if (TITLE_IMPORTED_SECTIONS.some(regex => regex.test(cleaned))) {
+      if (current.length) {
+        sections.push(current);
+        current = [];
+      }
+      current.push(cleaned);
+      sections.push(current);
+      current = [];
+      continue;
+    }
+    current.push(cleaned);
+  }
+  if (current.length) sections.push(current);
+  return sections;
+}
+
+function titleFromPattern(line, rank, score) {
+  const title = titleCandidateFromLine(line);
+  return title ? { value: title, rank, score } : null;
+}
+
+const TITLE_INTRO_PATTERN = /(برگزار\s*می(?:‌| )?(?:کند|کنیم|شود|کنه)|برگزار\s*خواهد\s*شد|با\s*افتخار\s*برگزار|میزبان\s*است)\s*[:：]?\s*$/i;
+const TITLE_SPLIT_PATTERNS = [
+  /\s+با\s+(?:حضور|سخنرانی|ارائه|مشارکت|همراهی|محور|موضوع)\b/i,
+  /\s+همراه\s+با\b/i,
+  /\s+در\s+حضور\b/i,
+  /\s+برگزار\s+می(?:‌| )?(?:شود|کند|کنیم|کنه)\b/i,
+  /\s+برگزار\s+خواهد\s*شد\b/i,
+  /\s+میزبان\s+است\b/i
+];
+const LEADING_DECOR_RE = /^[^A-Za-z0-9؀-ۿ]+/;
+
+function stripLeadingDecor(line) {
+  return String(line || "").replace(LEADING_DECOR_RE, "").trim();
+}
+
+function truncateTitleAtMarkers(line) {
+  let result = String(line || "");
+  for (const pattern of TITLE_SPLIT_PATTERNS) {
+    const idx = result.search(pattern);
+    if (idx > 0) {
+      result = result.slice(0, idx).trim();
+      break;
+    }
+  }
+  return result.replace(/\s*[:：\-–—]+\s*$/, "").trim();
+}
+
+function titleCandidateFromLine(line) {
+  if (!line) return "";
+  const stripped = stripLeadingDecor(line);
+  if (!stripped) return "";
+
+  if (/@|https?:\/\//i.test(stripped)) return "";
+  if (/^[#🌐]/.test(stripped)) return "";
+
+  const truncated = truncateTitleAtMarkers(stripped);
+  const title = cleanTitle(truncated);
+  if (!title || title.length < 3) return "";
+  if (/@|https?:\/\//.test(title)) return "";
+  return title;
+}
+
+function cleanTitle(title) {
+  let s = String(title || "").trim();
+  
+  // Remove surrounding quotes and punctuation
+  s = s.replace(/^[«"'\-–—\s]+|[»"'\-–—\s]+$/g, "");
+  
+  // Remove numbering patterns
+  s = s.replace(/^[#№]\s*\d+\s*[\-–—]?\s*/, "");
+  s = s.replace(/^\d+[\.\)]\s*/, "");
+  
+  // Remove trailing colons and dashes
+  s = s.replace(/\s*[:：\-–—]\s*$/, "");
+  
+  // Strip links, tags, and unwanted content
+  s = stripLinksTags(s);
+  
+  // Remove emojis and special characters (but keep Persian text)
+  s = s.replace(/[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\s\d]/g, " ");
+  
+  // Remove multiple spaces
+  s = s.replace(/\s+/g, " ");
+  
+  // Arabic to Persian conversion
+  s = s.replace(/ي/g, "ی").replace(/ك/g, "ک");
+  
+  // Remove common unwanted prefixes
+  s = s.replace(/^(برنامه|رویداد|فعالیت|اردو|مراسم)\s*[:：\-]?\s*/i, "");
+  
+  return s.slice(0, 140).trim();
+}
+
+
+function normalizeTitleKey(title) {
+  return cleanTitle(title)
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .trim();
+}
+
+
+function guessTitle(text) {
+  const lines = normalizeText(text).split(/\n+/).map(s => s.trim()).filter(Boolean);
+
+  // Introductory lines that end with برگزار/colon followed by the actual title
+  for (let i = 0; i < lines.length - 1; i++) {
+    const current = stripLeadingDecor(lines[i]);
+    if (!current) continue;
+    if (TITLE_INTRO_PATTERN.test(current)) {
+      const nextLine = lines[i + 1];
+      if (!isMetaLine(nextLine) && !isPrayerOrZekr(nextLine)) {
+        const candidate = titleCandidateFromLine(nextLine);
+        if (candidate) return candidate;
+      }
+    }
+  }
+
+  // 1) Lines starting with 📌 (but not meta lines)
+  for (const lineRaw of lines) {
+    if (lineRaw.startsWith('📌')) {
+      const line = lineRaw.replace(/^📌\s*/, "").trim();
+      if (!isMetaLine(line) && !isPrayerOrZekr(line) && line.length >= 4) {
+        const title = titleCandidateFromLine(line);
+        if (title) return title;
+      }
+    }
+  }
+
+  // 2) Quoted titles
+  for (const line of lines) {
+    const quotedMatch = line.match(/[«"《<]\s*([^»"》>]+)\s*[»"》>]/);
+    if (quotedMatch && !isPrayerOrZekr(quotedMatch[1])) {
+      const title = titleCandidateFromLine(quotedMatch[1]);
+      if (title) return title;
+    }
+  }
+
+  // 3) Event type keywords (expanded)
+  const eventKeywords = /(ویژه(?:\s*برنامه)?|سمینار|همایش|کارگاه|نشست|وبینار|مراسم|جلسه|دوره|کلاس|کنفرانس|مسابقه|آزمون|اردو|برنامه|فعالیت|رویداد|هم\s*نوردی|کوهنوردی|پیاده\s*روی|تور|سفر|بازدید|گردش|تفریح|ورزش|تیم|باشگاه|انجمن|هیئت|تشکل|رصد|ماه\s*گرفتگی|ستاره\s*شناسی|آموزش|مکالمه|زبان|اسپانیایی|انگلیسی|شطرنج|انتگرال|دیتاساینس|علم\s*داده|یادگیری\s*ماشین|هوش\s*مصنوعی|تربیت|درمانگر|کودک|جستجوی\s*منابع|پژوهشی|علم\s*سنجی|شاخص|تروما|روان\s*شناسی|مشاوره|حقوق|قضایی|ولادت|حضرت|رسول|امام|صادق|جشن|عید|هیئت|دونات|کار\s*تیمی|نوآوری|اسنواتک|تجزیه|ترکیب|نگارش|صرف|نحو|ترجمه|مطبوعاتی|ساختار|دوگانه|گفتاری|نوشتاری|قرآن|کریم|رسانه|خبر|خبرنگاری|گویندگی|کتابخانه|قوانین|خدمات|پایگاه|اطلاعاتی|SPSS|آمار|تحلیل|آماری|استارت|هاب|مسیر|شغلی|داده|ثبتی|مبنا|آمار|ثبتی|سینما|سیاست|گفت\s*وگو|امر\s*ملّی|فیلم|نمایش|داستان\s*خوانی|جشنواره|داستان\s*کوتاه|ادبیات|کتاب|خوانی|نقد|تحلیل|فصل|کانون|برداشت|ACM|ICPC|فندق|سمپوزیوم|آیین\s*رونمایی|Neuro\s*Spark|EndNote|Research\s*Club|گپ\s*دانشجویی)/;
+  for (const line of lines) {
+    if (isMetaLine(line) || isPrayerOrZekr(line)) continue;
+
+    const keywordPatterns = [
+      new RegExp(`^${eventKeywords.source}\\s*[:：\-]?\\s*(.+)$`),
+      new RegExp(`^(.+)\\s*${eventKeywords.source}`),
+      new RegExp(`${eventKeywords.source}\\s+(.+?)(?:\\.|\\n|$)`)
+    ];
+
+    for (const pattern of keywordPatterns) {
+      const keywordMatch = line.match(pattern);
+      if (keywordMatch && keywordMatch[1]) {
+        let candidateSource = keywordMatch[1];
+        if (pattern === keywordPatterns[0]) {
+          const prefixMatch = line.match(eventKeywords);
+          if (prefixMatch) {
+            candidateSource = `${prefixMatch[0]} ${candidateSource}`.trim();
+          }
+        }
+        const title = titleCandidateFromLine(candidateSource);
+        if (title) return title;
+      }
+    }
+  }
+
+  // 4) Two-line pattern: نشست/جلسه + next line
+  for (let i = 0; i < lines.length - 1; i++) {
+    const currentLine = lines[i];
+    const nextLine = lines[i + 1];
+
+    if (/نشست|جلسه/.test(currentLine) && !isMetaLine(currentLine) &&
+        !isMetaLine(nextLine) && !isPrayerOrZekr(nextLine)) {
+      const combined = `${stripLeadingDecor(currentLine).replace(/^[🔸•▪️\-]+/, "").trim()} ${stripLeadingDecor(nextLine).replace(/^[🔸•▪️\-]+/, "").trim()}`.trim();
+      const title = titleCandidateFromLine(combined);
+      if (title) return title;
+    }
+  }
+
+  // 5) Special patterns for common announcement formats
+  for (const line of lines) {
+    if (isMetaLine(line) || isPrayerOrZekr(line)) continue;
+
+    const ordinalSeriesMatch = line.match(/(اولین|دومین|سومین|چهارمین|پنجمین)\s+جلسه\s+از\s+سری\s+وبینارهای\s+(.+)/);
+    if (ordinalSeriesMatch) {
+      const title = titleCandidateFromLine(`وبینارهای ${ordinalSeriesMatch[2]}`);
+      if (title) return title;
+    }
+
+    const icpcMatch = line.match(/وبینار\s+(.+ICPC.+)/i);
+    if (icpcMatch) {
+      const title = titleCandidateFromLine(icpcMatch[1]);
+      if (title) return title;
+    }
+
+    const symposiumMatch = line.match(/سمپوزیوم\s+(.+)/);
+    if (symposiumMatch) {
+      const title = titleCandidateFromLine(`سمپوزیوم ${symposiumMatch[1]}`);
+      if (title) return title;
+    }
+
+    const unveilingMatch = line.match(/آیین\s+رونمایی\s+از\s+(.*)/);
+    if (unveilingMatch) {
+      const title = titleCandidateFromLine(`رونمایی ${unveilingMatch[1]}`);
+      if (title) return title;
+    }
+
+    const numberedEventMatch = line.match(/(\d+)\s*(?:امین|مین|م)\s*(برنامه|رویداد|فعالیت|اردو|مراسم|نشست|جلسه)\s+(.+)/);
+    if (numberedEventMatch) {
+      const title = titleCandidateFromLine(numberedEventMatch[3]);
+      if (title) return title;
+    }
+
+    const emojiWrappedMatch = line.match(/[✨🌟⭐💫]+\s*(.+?)\s*[✨🌟⭐💫]+/);
+    if (emojiWrappedMatch) {
+      const title = titleCandidateFromLine(emojiWrappedMatch[1]);
+      if (title) return title;
+    }
+
+    const eventTimeMatch = line.match(/رویداد\s+(.+)/);
+    if (eventTimeMatch) {
+      const title = titleCandidateFromLine(eventTimeMatch[1]);
+      if (title) return title;
+    }
+
+    const onlineCourseMatch = line.match(/دوره\s+آنلاین\s+آموزش\s+(.+)/);
+    if (onlineCourseMatch) {
+      const title = titleCandidateFromLine(onlineCourseMatch[1]);
+      if (title) return title;
+    }
+
+    const workshopMatch = line.match(/کارگاه\s+آشنایی\s+با\s+(.+)/);
+    if (workshopMatch) {
+      const title = titleCandidateFromLine(workshopMatch[1]);
+      if (title) return title;
+    }
+
+    const specialEventMatch = line.match(/ویژه\s+برنامه\s+(.+)/);
+    if (specialEventMatch) {
+      const title = titleCandidateFromLine(specialEventMatch[1]);
+      if (title) return title;
+    }
+
+    const observationMatch = line.match(/رصد\s+(.+)/);
+    if (observationMatch) {
+      const title = titleCandidateFromLine(observationMatch[1]);
+      if (title) return title;
+    }
+
+    const seriesMatch = line.match(/سلسله\s+جلسات\s+(.+)/);
+    if (seriesMatch) {
+      const title = titleCandidateFromLine(seriesMatch[1]);
+      if (title) return title;
+    }
+
+    const workshopBasicMatch = line.match(/کارگاه\s+(.+?)\s+مقدماتی/);
+    if (workshopBasicMatch) {
+      const title = titleCandidateFromLine(`${workshopBasicMatch[1]} مقدماتی`);
+      if (title) return title;
+    }
+
+    const workshopAdvancedMatch = line.match(/کارگاه\s+(.+)/);
+    if (workshopAdvancedMatch) {
+      const title = titleCandidateFromLine(workshopAdvancedMatch[1]);
+      if (title) return title;
+    }
+
+    const startupMatch = line.match(/استارت\s+هاب\s*\d*\s*[|]\s*(.+)/);
+    if (startupMatch) {
+      const title = titleCandidateFromLine(startupMatch[1]);
+      if (title) return title;
+    }
+
+    const dataMatch = line.match(/داده‌های\s+(.+)/);
+    if (dataMatch) {
+      const title = titleCandidateFromLine(`داده‌های ${dataMatch[1]}`);
+      if (title) return title;
+    }
+
+    const chapterMatch = line.match(/فصل\s+(.+)/);
+    if (chapterMatch) {
+      const title = titleCandidateFromLine(chapterMatch[1]);
+      if (title) return title;
+    }
+
+    const discussionMatch = line.match(/گفت‌وگو\s+درباره‌ی\s+(.+)/);
+    if (discussionMatch) {
+      const title = titleCandidateFromLine(`گفت‌وگو درباره‌ی ${discussionMatch[1]}`);
+      if (title) return title;
+    }
+
+    const readingMatch = line.match(/نشست\s+(.+)/);
+    if (readingMatch) {
+      const title = titleCandidateFromLine(readingMatch[1]);
+      if (title) return title;
+    }
+  }
+
+  // 6) First suitable line
+  for (const line of lines) {
+    if (isMetaLine(line) || isPrayerOrZekr(line)) continue;
+    if (TITLE_INTRO_PATTERN.test(stripLeadingDecor(line))) continue;
+    if (line.length >= 4 && line.length <= 120) {
+      const title = titleCandidateFromLine(line);
+      if (title) return title;
+    }
+  }
+
+  // 7) Fallback - combine first few words
+  const allText = lines.map(stripLeadingDecor).join(" ").replace(/[^\p{L}\p{N}\s]/gu, " ");
+  const words = allText.split(/\s+/).filter(w => w.length > 1).slice(0, 8);
+  return cleanTitle(words.join(" ")) || "برنامه";
+}
+
+
+/* ================== IMPROVED Time parsing ================== */
+const TIME_MARKERS = /(?:⏰(?:️)?|🕒|🕘|🕓|🕔|🕕|🕖|🕗|🕙|🕚|🕛|🕰️|⏱️|ساعت|زمان|از\s+ساعت)/;
+const MERIDIEM_HINTS = [
+  { pattern: /(صبح|بامداد|سپیده|سحر|am)/i, tag: 'AM' },
+  { pattern: /(بعد\s*از\s*ظهر|بعدازظهر|بعدالظهر|عصر|غروب|pm|پسین)/i, tag: 'PM' },
+  { pattern: /(شب|امشب|شامگاه|نیمه\s*شب|شبانه|پاسی\s*از\s*شب)/i, tag: 'NIGHT' },
+  { pattern: /(ظهر|نیمروز)/i, tag: 'NOON' }
+];
+
+function normalizeMeridiemTag(tag) {
+  if (!tag) return '';
+  const compact = String(tag)
+    .toLowerCase()
+    .replace(/\u200c/g, '')
+    .replace(/\s+/g, '');
+  if (!compact) return '';
+  if (compact.includes('am') || compact.includes('صبح') || compact.includes('بامداد') || compact.includes('سپیده') || compact.includes('سحر')) {
+    return 'AM';
+  }
+  if (compact.includes('بعدازظهر') || compact.includes('بعدالظهر') || compact.includes('pm') || compact.includes('عصر') || compact.includes('غروب') || compact.includes('پسین')) {
+    return 'PM';
+  }
+  if (compact.includes('شب') || compact.includes('شامگاه') || compact.includes('نیمهشب') || compact.includes('پاسیازشب')) {
+    return 'NIGHT';
+  }
+  if (compact.includes('ظهر') || compact.includes('نیمروز')) {
+    return 'NOON';
+  }
+  return '';
+}
+
+function extractMeridiemTag(line, capturedTag) {
+  const normalizedCaptured = normalizeMeridiemTag(capturedTag);
+  if (normalizedCaptured) return normalizedCaptured;
+  const normalizedLine = String(line).toLowerCase();
+  for (const hint of MERIDIEM_HINTS) {
+    if (hint.pattern.test(normalizedLine)) {
+      return hint.tag;
+    }
+  }
+  return '';
+}
+
+function preprocessTimeLine(line) {
+  if (!line) return '';
+  let result = String(line).replace(/⏰️/g, '⏰');
+  result = result.replace(/الی/gi, 'تا');
+  result = result.replace(/از\s+ساعت/gi, 'ساعت');
+  result = result.replace(/تا\s+ساعت/gi, 'تا ');
+  result = result.replace(/ساعت\s*[:：=]?/gi, 'ساعت ');
+  result = result.replace(/زمان(?:\s*برگزاری)?\s*[:：=]?/gi, 'ساعت ');
+  result = result.replace(/(\d{1,2})\s*[_ـ]\s*(\d{1,2})/g, '$1 تا $2');
+  result = result.replace(/(\d{1,2})\s*[–—−\-]\s*(\d{1,2})/g, '$1 تا $2');
+  result = result.replace(/(\d)تا(\d)/g, '$1 تا $2');
+  result = result.replace(/\s{2,}/g, ' ');
+  return result.trim();
+}
+
+function meridiemApply(hour, tag) {
+  const normalized = normalizeMeridiemTag(tag);
+  if (!normalized) return hour;
+
+  if (normalized === 'AM') {
+    return hour === 12 ? 0 : hour;
+  }
+  if (normalized === 'PM') {
+    if (hour < 12) return hour + 12;
+    return hour;
+  }
+  if (normalized === 'NOON') {
+    if (hour === 12) return 12;
+    if (hour < 12) return hour + 12;
+    return hour;
+  }
+  if (normalized === 'NIGHT') {
+    if (hour === 12) return 0;
+    if (hour < 12) return hour + 12;
+    return hour;
+  }
+  return hour;
+}
+
+function parseTimeDetailed(textRaw) {
+  const text = toEnglishDigits(normalizeText(textRaw));
+  
+  if (/اذان\s*مغرب/.test(text)) {
+    return { start: { h: 19, m: 0 }, end: null };
+  }
+
+  const lines = text.split('\n');
+
+  for (const rawLine of lines) {
+    if (!TIME_MARKERS.test(rawLine)) continue;
+
+    if (/نماز\s*(?:مغرب|مغرب و عشا)/i.test(rawLine)) {
+      return { start: { h: 19, m: 0 }, end: null };
+    }
+
+    const processedLine = preprocessTimeLine(rawLine);
+    if (!processedLine) continue;
+
+    const rangePattern = /ساعت\s*(\d{1,2})(?:[:٫\.،:](\d{2}))?\s*(?:\s*(صبح|ظهر|بعد\s*از\s*ظهر|بعدازظهر|عصر|غروب|شب|بامداد|AM|PM|am|pm))?\s*(?:تا|الی)\s*(\d{1,2})(?:[:٫\.،:](\d{2}))?(?:\s*(صبح|ظهر|بعد\s*از\s*ظهر|بعدازظهر|عصر|غروب|شب|بامداد|AM|PM|am|pm))?/i;
+    const rangeMatch = processedLine.match(rangePattern);
+
+    if (rangeMatch) {
+      let h1 = parseInt(rangeMatch[1], 10);
+      const m1 = rangeMatch[2] ? parseInt(rangeMatch[2], 10) : 0;
+      let h2 = parseInt(rangeMatch[4], 10);
+      const m2 = rangeMatch[5] ? parseInt(rangeMatch[5], 10) : 0;
+
+      const startTag = extractMeridiemTag(rawLine, rangeMatch[3]);
+      const endTag = extractMeridiemTag(rawLine, rangeMatch[6] || rangeMatch[3]);
+
+      h1 = meridiemApply(h1, startTag || endTag);
+      h2 = meridiemApply(h2, endTag || startTag);
+
+      return {
+        start: { h: h1, m: m1 },
+        end: { h: h2, m: m2 }
+      };
+    }
+
+    const singlePattern = /ساعت\s*(\d{1,2})(?:[:٫\.،:](\d{2}))?(?:\s*(صبح|ظهر|بعد\s*از\s*ظهر|بعدازظهر|عصر|غروب|شب|بامداد|AM|PM|am|pm))?/i;
+    const singleMatch = processedLine.match(singlePattern);
+
+    if (singleMatch) {
+      let h = parseInt(singleMatch[1], 10);
+      const m = singleMatch[2] ? parseInt(singleMatch[2], 10) : 0;
+      const tag = extractMeridiemTag(rawLine, singleMatch[3]);
+
+      h = meridiemApply(h, tag);
+
+      return { start: { h, m }, end: null };
+    }
+  }
+
+  return null;
+}
+
+function timeKeyForSort(textRaw) {
+  const result = parseTimeDetailed(textRaw);
+  if (!result) return 24 * 60 + 59; // Unknown time goes to end
+  return result.start.h * 60 + result.start.m;
+}
+
+function displayTimeFa(textRaw) {
+  const result = parseTimeDetailed(textRaw);
+  if (!result) return "ساعت نامشخص";
+  
+  const startTime = `${String(result.start.h).padStart(2, "0")}:${String(result.start.m).padStart(2, "0")}`;
+  
+  if (result.end) {
+    const endTime = `${String(result.end.h).padStart(2, "0")}:${String(result.end.m).padStart(2, "0")}`;
+    return `ساعت ${toFaNum(startTime)} الی ${toFaNum(endTime)}`;
+  }
+  
+  return `ساعت ${toFaNum(startTime)}`;
+}
+
+/* ================== IMPROVED Location parsing ================== */
+const ONLINE_PATTERNS = [
+  /آنلاین|آنلاين/i,
+  /مجازی|مجازى/i,
+  /اسکای\s*روم|sky\s*room|اسکای‌روم/i,
+  /LMS/i,
+  /ادوب(?:e)?\s*کانکت|adobe\s*connect/i,
+  /webinar|وبینار/i,
+  /meet\.google\.com|zoom\.us|teams\.microsoft/i,
+  /در\s*بستر|بستر\s*آنلاین/i,
+  /پلتفرم\s*آموزشی/i
+];
+
+function isOnlineEvent(text) {
+  return ONLINE_PATTERNS.some(pattern => pattern.test(text));
+}
+
+function guessLocation(text) {
+  const lines = normalizeText(text).split(/\n+/).map(s => s.trim()).filter(Boolean);
+
+  if (isOnlineEvent(text)) {
+    return "به‌صورت مجازی";
+  }
+
+  const locationCandidates = [];
+
+  const markerLabels = [
+    'زمان و مکان',
+    'محل برگزاری',
+    'محل تجمع',
+    'محل حرکت',
+    'محل اجرا',
+    'مکان',
+    'محل',
+    'آدرس',
+    'لوکیشن'
+  ];
+
+  const venueKeywords = /(دانشگاه|دانشکده|تالار|سالن|آمفی|مسجد|پردیس|کتابخانه|کتاب‌?فروشی|مرکز\s*نوآوری|ساختمان|خیابان|بلوار|میدان|اتاق|طبقه|هتل|فرهنگسرا|نگارخانه|پارک|پارکینگ|موزه|مجتمع|مصلی|گلستان|پل|کلاس)/;
+  const timeLikePattern = /(ساعت|زمان|تا\s*ساعت|از\s*ساعت|\d{1,2}\s*(?:[:٫\.،:]\d{2})|اذان|طلوع|غروب)/;
+
+  function looksLikeTime(line) {
+    return timeLikePattern.test(line || '');
+  }
+
+  function cleanDecor(line) {
+    let cleaned = stripLeadingDecor(line || '')
+      .replace(/^📍[\s|]*/, '')
+      .replace(/^\|+/, '')
+      .replace(/^#+/, '')
+      .trim();
+    cleaned = cleaned.replace(/#[^\s]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    return cleaned;
+  }
+
+  function addCandidate(value, weight = 4) {
+    const textValue = cleanDecor(value);
+    if (!textValue) return;
+    if (/[@]{1}|https?:\/\//i.test(textValue)) return;
+    locationCandidates.push({ weight, text: textValue });
+  }
+
+  function extractAfterMarker(line, marker) {
+    const lower = line.toLowerCase();
+    const markerLower = marker.toLowerCase();
+    if (!lower.startsWith(markerLower)) return null;
+    let rest = line.slice(marker.length);
+    rest = rest.replace(/^\s*/, '');
+    rest = rest.replace(/^[:：\-|،]+\s*/, '');
+    return rest.trim();
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const originalLine = lines[i];
+    if (!originalLine) continue;
+    const cleanedLine = cleanDecor(originalLine);
+    if (!cleanedLine) continue;
+
+    let handled = false;
+
+    for (const marker of markerLabels) {
+      const remainder = extractAfterMarker(cleanedLine, marker);
+      if (remainder === null) continue;
+
+      if (marker === 'زمان و مکان') {
+        if (remainder && !looksLikeTime(remainder)) {
+          addCandidate(remainder, 5);
+          handled = true;
+          break;
+        }
+        for (let offset = 1; offset <= 3 && i + offset < lines.length; offset++) {
+          const lookahead = cleanDecor(lines[i + offset]);
+          if (!lookahead) continue;
+          if (looksLikeTime(lookahead) || isMetaLine(lookahead)) continue;
+          addCandidate(lookahead, 4);
+          handled = true;
+          break;
+        }
+        if (handled) break;
+        continue;
+      }
+
+      if (remainder) {
+        addCandidate(remainder, 6);
+        handled = true;
+        break;
+      }
+
+      for (let offset = 1; offset <= 2 && i + offset < lines.length; offset++) {
+        const lookahead = cleanDecor(lines[i + offset]);
+        if (!lookahead) continue;
+        if (looksLikeTime(lookahead) || isMetaLine(lookahead)) continue;
+        addCandidate(lookahead, 4);
+        handled = true;
+        break;
+      }
+      break;
+    }
+
+    if (!handled && venueKeywords.test(cleanedLine) && !looksLikeTime(cleanedLine)) {
+      addCandidate(cleanedLine, 3);
+    }
+  }
+
+  if (locationCandidates.length > 0) {
+    locationCandidates.sort((a, b) => b.weight - a.weight);
+    return locationCandidates[0].text || "مکان اعلام‌نشده";
+  }
+
+  return "مکان اعلام‌نشده";
+}
+
+function getSourceInfo(msg) {
+  const fo = msg.forward_origin;
+  if (fo && fo.type === "channel" && fo.chat && fo.chat.username && fo.message_id) {
+    return {
+      title: fo.chat.title || "",
+      url: `https://t.me/${fo.chat.username}/${fo.message_id}`
+    };
+  }
+  
+  const ch = msg.forward_from_chat;
+  if (ch && ch.username && msg.forward_from_message_id) {
+    return {
+      title: ch.title || "",
+      url: `https://t.me/${ch.username}/${msg.forward_from_message_id}`
+    };
+  }
+  
+  return { title: "", url: "" };
+}
+
+function findOrganizerInText(text) {
+  const lines = normalizeText(text).split(/\n+/).map(s => s.trim()).filter(Boolean);
+  const organizers = [];
+  
+  // Look for explicit organizer mentions
+  const organizerPatterns = [
+    /^(?:برگزارکننده|توسط)\s*[:：\-]?\s*(.+)$/,
+    /^(?:انجمن|هیئت|باشگاه|دانشکده|سازمان|مرکز|آکادمی)\s+(.+)$/,
+    /^(?:انجمن|هیئت|باشگاه|دانشکده|سازمان|مرکز|آکادمی)[^\n]+$/
+  ];
+  
+  for (const line of lines) {
+    for (const pattern of organizerPatterns) {
+      const match = line.match(pattern);
+      if (match) {
+        if (match[1]) {
+          organizers.push(match[1].trim());
+        } else {
+          organizers.push(line.trim());
+        }
+        break;
+      }
+    }
+  }
+  
+  return organizers[0] || "";
+}
+
+function decideOrganizer(text, source) {
+  const normalizedText = normalizeText(text);
+  
+  // Check for university mentions - but only if there's collaboration indicated
+  const hasCollaboration = /(?:با\s*همکاری|همکاری|مشارکت)/.test(normalizedText);
+  
+  if (hasCollaboration) {
+    const hasUIMS = /دانشگاه\s*علوم\s*پزشکی\s*اصفهان/.test(normalizedText);
+    const hasUI = /دانشگاه\s*اصفهان/.test(normalizedText) && !hasUIMS;
+    
+    if (hasUIMS) {
+      return {
+        label: "دانشگاه علوم پزشکی اصفهان",
+        url: source.url || ""
+      };
+    }
+    
+    if (hasUI) {
+      return {
+        label: "دانشگاه اصفهان",
+        url: source.url || ""
+      };
+    }
+  }
+  
+  // Try to find organizer in text
+  const textOrganizer = findOrganizerInText(text);
+  if (textOrganizer) {
+    return {
+      label: textOrganizer,
+      url: source.url || ""
+    };
+  }
+  
+  // Fallback to source title or default
+  const label = source.title || "برگزارکننده";
+  return {
+    label: label,
+    url: source.url || ""
+  };
+}
+
+function normalizeOrganizerKey(s) {
+  return String(s || "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .replace(/ي/g, "ی")
+    .replace(/ك/g, "ک")
+    .toLowerCase()
+    .trim();
+}
+
+/* ================== Date parsing (Jalali conversion) ================== */
+const WDAY_TO_JS = {
+  "یکشنبه": 0, "دوشنبه": 1, "سه‌شنبه": 2, "چهارشنبه": 3,
+  "پنجشنبه": 4, "جمعه": 5, "شنبه": 6
+};
+
+function currentJalaliYear() {
+  const d = new Date();
+  const j = toJalaali(d.getFullYear(), d.getMonth() + 1, d.getDate());
+  return j.jy;
+}
+
+function faMonthToNum(monthName) {
+  const months = {
+    "فروردین": 1, "اردیبهشت": 2, "خرداد": 3, "تیر": 4, "مرداد": 5, "شهریور": 6,
+    "مهر": 7, "آبان": 8, "آذر": 9, "دی": 10, "بهمن": 11, "اسفند": 12
+  };
+  return months[monthName] || 1;
+}
+
+function parsePersianDate(text) {
+  const normalizedText = normalizeText(text)
+    .replace(/سه\s*شنبه/g, "سه‌شنبه")
+    .replace(/چهار\s*شنبه/g, "چهارشنبه")
+    .replace(/پنج\s*شنبه/g, "پنجشنبه");
+  
+  console.log('DEBUG parsePersianDate - Original text:', text.substring(0, 200));
+  console.log('DEBUG parsePersianDate - Normalized text:', normalizedText.substring(0, 200));
+  
+  // Check for weekly markers
+  const weeklyExplicit = /\bهر\s*(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه|هفته)\b/.test(normalizedText) ||
+                        /\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)(?:‌| )?ها\b/.test(normalizedText);
+
+  let match;
+  
+  // 1) Numeric format: YYYY/MM/DD
+  match = normalizedText.match(/([12]\d{3})[\/\-.٫](\d{1,2})[\/\-.٫](\d{1,2})/);
+  if (match) {
+    const jy = parseInt(match[1]);
+    const jm = parseInt(match[2]);
+    const jd = parseInt(match[3]);
+    const day = (normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\b/) || [])[1] || null;
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 2) Weekday + day + month + optional year
+  match = normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)[،,\s]+(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)(?:\s+([12]\d{3}))?/);
+  if (match) {
+    const day = match[1];
+    const jd = parseInt(match[2]);
+    const jm = faMonthToNum(match[3]);
+    const jy = match[4] ? parseInt(match[4]) : currentJalaliYear();
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 2.5) "روز" + Weekday + day + month + optional year (more flexible)
+  match = normalizedText.match(/\bروز\s+(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)[،,\s]+(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)(?:\s+([12]\d{3}))?/);
+  if (match) {
+    const day = match[1];
+    const jd = parseInt(match[2]);
+    const jm = faMonthToNum(match[3]);
+    const jy = match[4] ? parseInt(match[4]) : currentJalaliYear();
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 2.6) "روز" + Weekday + day + month + "ماه" + optional year
+  match = normalizedText.match(/\bروز\s+(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)[،,\s]+(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)\s+ماه(?:\s+([12]\d{3}))?/);
+  if (match) {
+    const day = match[1];
+    const jd = parseInt(match[2]);
+    const jm = faMonthToNum(match[3]);
+    const jy = match[4] ? parseInt(match[4]) : currentJalaliYear();
+    console.log('DEBUG: Found date with pattern 2.6:', { day, jd, jm, jy });
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 2.7) More flexible pattern for "روز جمعه، ۲۸ شهریور ماه"
+  match = normalizedText.match(/روز\s+(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)[،,\s]*(\d{1,2})\s*(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)\s*ماه/);
+  if (match) {
+    const day = match[1];
+    const jd = parseInt(match[2]);
+    const jm = faMonthToNum(match[3]);
+    const jy = currentJalaliYear();
+    console.log('DEBUG: Found date with pattern 2.7:', { day, jd, jm, jy });
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 3) Day + month + optional year (without weekday)
+  match = normalizedText.match(/\b(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)(?:\s+([12]\d{3}))?/);
+  if (match) {
+    const jd = parseInt(match[1]);
+    const jm = faMonthToNum(match[2]);
+    const jy = match[3] ? parseInt(match[3]) : currentJalaliYear();
+    const day = (normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\b/) || [])[1] || null;
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 3.5) Day + month + "ماه" + optional year (without weekday)
+  match = normalizedText.match(/\b(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)\s+ماه(?:\s+([12]\d{3}))?/);
+  if (match) {
+    const jd = parseInt(match[1]);
+    const jm = faMonthToNum(match[2]);
+    const jy = match[3] ? parseInt(match[3]) : currentJalaliYear();
+    const day = (normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\b/) || [])[1] || null;
+    console.log('DEBUG: Found date with pattern 3.5:', { day, jd, jm, jy });
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 3.6) More flexible pattern for "۲۸ شهریور ماه"
+  match = normalizedText.match(/(\d{1,2})\s*(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)\s*ماه/);
+  if (match) {
+    const jd = parseInt(match[1]);
+    const jm = faMonthToNum(match[2]);
+    const jy = currentJalaliYear();
+    const day = (normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\b/) || [])[1] || null;
+    console.log('DEBUG: Found date with pattern 3.6:', { day, jd, jm, jy });
+    return { jy, jm, jd, day, rec: weeklyExplicit };
+  }
+  
+  // 4) Only weekday (for recurring events)
+  if (weeklyExplicit) {
+    const dayName = (normalizedText.match(/\b(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)\b/) || [])[1];
+    if (dayName) {
+      const today = new Date();
+      const j = toJalaali(today.getFullYear(), today.getMonth() + 1, today.getDate());
+      const g = toGregorian(j.jy, j.jm, j.jd);
+      
+      let targetDate = new Date(g.gy, g.gm - 1, g.gd);
+      const targetDayIndex = WDAY_TO_JS[dayName];
+      
+      // Find next occurrence of the target weekday
+      for (let i = 0; i < 7; i++) {
+        if (targetDate.getDay() === targetDayIndex) break;
+        targetDate = new Date(targetDate.getTime() + 86400000);
+      }
+      
+      const j2 = toJalaali(targetDate.getFullYear(), targetDate.getMonth() + 1, targetDate.getDate());
+      return { jy: j2.jy, jm: j2.jm, jd: j2.jd, day: dayName, rec: true };
+    }
+  }
+  
+  return null;
+}
+
+
+function extractAdditionalDates(text, primaryDate) {
+  const normalized = normalizeText(text);
+  const pattern = /(?:روز\s+)?(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)?\s*(\d{1,2})\s+(فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)(?:\s+ماه)?(?:\s+([12]\d{3}))?/g;
+  const extras = [];
+  let match;
+  const baseYear = primaryDate?.jy ?? currentJalaliYear();
+  let lastYear = baseYear;
+
+  while ((match = pattern.exec(normalized)) !== null) {
+    const weekday = match[1] || null;
+    const day = parseInt(match[2], 10);
+    const month = faMonthToNum(match[3]);
+    if (!month || !day) continue;
+    const year = match[4] ? parseInt(match[4], 10) : lastYear;
+    lastYear = year;
+
+    if (primaryDate && day === primaryDate.jd && month === primaryDate.jm && year === primaryDate.jy) {
+      continue;
+    }
+
+    extras.push({ jy: year, jm: month, jd: day, weekday });
+  }
+
+  const unique = [];
+  const keySet = new Set();
+  for (const extra of extras) {
+    const key = `${extra.jy}-${extra.jm}-${extra.jd}`;
+    if (keySet.has(key)) continue;
+    keySet.add(key);
+    unique.push(extra);
+  }
+
+  return unique;
+}
+
+/* ================== Jalali <-> Gregorian conversion ================== */
+function div(a, b) { return Math.trunc(a / b); }
+
+function g2d(gy, gm, gd) {
+  const a = div(14 - gm, 12);
+  const y = gy + 4800 - a;
+  const m = gm + 12 * a - 3;
+  return gd + div(153 * m + 2, 5) + 365 * y + div(y, 4) - div(y, 100) + div(y, 400) - 32045;
+}
+
+function d2g(jdn) {
+  let a = jdn + 32044;
+  let b = div(4 * a + 3, 146097);
+  let c = a - div(146097 * b, 4);
+  const d = div(4 * c + 3, 1461);
+  const e = c - div(1461 * d, 4);
+  const m = div(5 * e + 2, 153);
+  const gd = e - div(153 * m + 2, 5) + 1;
+  const gm = m + 3 - 12 * div(m, 10);
+  const gy = 100 * b + d - 4800 + div(m, 10);
+  return { gy, gm, gd };
+}
+
+function jalCal(jy) {
+  const br = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+  let bl = br.length;
+  let gy = jy + 621;
+  let leapJ = -14;
+  let jp = br[0];
+  let jm, jump, n, i;
+  
+  if (jy < jp || jy >= br[bl - 1]) throw new Error("Invalid Jalali year");
+  
+  for (i = 1; i < bl; i++) {
+    jm = br[i];
+    jump = jm - jp;
+    if (jy < jm) break;
+    leapJ += div(jump, 33) * 8 + div((jump % 33), 4);
+    jp = jm;
+  }
+  
+  n = jy - jp;
+  leapJ += div(n, 33) * 8 + div((n % 33) + 3, 4);
+  const leapG = div(gy, 4) - div((div(gy, 100) + 1) * 3, 4) - 150;
+  const march = 20 + (leapJ - leapG);
+  
+  return { gy, march };
+}
+
+function j2d(jy, jm, jd) {
+  const r = jalCal(jy);
+  const jdn1f = g2d(r.gy, 3, r.march);
+  const off = (jm <= 7) ? ((jm - 1) * 31) : ((jm - 7) * 30 + 186);
+  return jdn1f + off + (jd - 1);
+}
+
+function d2j(jdn) {
+  const g = d2g(jdn);
+  let jy = g.gy - 621;
+  let r = jalCal(jy);
+  let jdn1f = g2d(r.gy, 3, r.march);
+  let k = jdn - jdn1f;
+  let jm, jd;
+  
+  if (k >= 0) {
+    if (k <= 185) {
+      jm = 1 + div(k, 31);
+      jd = (k % 31) + 1;
+    } else {
+      k -= 186;
+      jm = 7 + div(k, 30);
+      jd = (k % 30) + 1;
+    }
+  } else {
+    jy -= 1;
+    r = jalCal(jy);
+    jdn1f = g2d(r.gy, 3, r.march);
+    k = jdn - jdn1f;
+    if (k <= 185) {
+      jm = 1 + div(k, 31);
+      jd = (k % 31) + 1;
+    } else {
+      k -= 186;
+      jm = 7 + div(k, 30);
+      jd = (k % 30) + 1;
+    }
+  }
+  
+  return { jy, jm, jd };
+}
+
+function toJalaali(gy, gm, gd) {
+  return d2j(g2d(gy, gm, gd));
+}
+
+function toGregorian(jy, jm, jd) {
+  return d2g(j2d(jy, jm, jd));
+}
+
+function jLabel(isoDate) {
+  try {
+    const date = new Date(isoDate + "T12:00:00");
+    const formatter = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+      weekday: 'long',
+      day: '2-digit',
+      month: 'long'
+    });
+    return formatter.format(date);
+  } catch {
+    return isoDate;
+  }
+}
+
+/* ================== Database operations ================== */
+function todayTehranISO() {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  return formatter.format(new Date());
+}
+
+async function cleanupOld(env) {
+  const today = todayTehranISO();
+  try {
+    await env.DB.prepare(`DELETE FROM events WHERE "date" < ?`).bind(today).run();
+  } catch (e) {
+    console.error('Cleanup error:', e);
+  }
+
+  const cutoff = Math.floor(Date.now() / 1000) - 48 * 3600;
+  try {
+    await env.DB.prepare(`DELETE FROM edit_sessions WHERE started_at < ?`).bind(cutoff).run();
+  } catch (e) {
+    console.error('Cleanup edit sessions error:', e);
+  }
+}
+
+async function ensureSchema(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT, day TEXT,
+    title TEXT, title_norm TEXT,
+    time TEXT, start_time INTEGER,
+    location TEXT,
+    organizer TEXT, organizer_url TEXT,
+    description TEXT,
+    recurring INTEGER, end_date TEXT, created_by INTEGER,
+    source_url TEXT,
+    event_uid TEXT
+  );`).run();
+
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS seen(
+    chat_id INTEGER, message_id INTEGER, UNIQUE(chat_id,message_id)
+  );`).run();
+
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS edit_sessions(
+    chat_id INTEGER PRIMARY KEY,
+    event_id INTEGER,
+    started_at INTEGER
+  );`).run();
+
+  // Remove old problematic index if exists
+  try {
+    await env.DB.prepare(`DROP INDEX IF EXISTS idx_event_unique;`).run();
+  } catch { }
+
+  // Create proper indexes
+  try {
+    await env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_event_uid ON events(event_uid);`).run();
+  } catch { }
+  try {
+    await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_date ON events("date");`).run();
+  } catch { }
+  try {
+    await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_org ON events(organizer);`).run();
+  } catch { }
+
+  // Add missing columns
+  const columnsToAdd = [
+    'title_norm TEXT',
+    'start_time INTEGER',
+    'organizer_url TEXT',
+    'event_uid TEXT'
+  ];
+  
+  for (const column of columnsToAdd) {
+    try {
+      await env.DB.prepare(`ALTER TABLE events ADD COLUMN ${column};`).run();
+    } catch { }
+  }
+}
+
+function buildEventUID(dateISO, title_norm, start_time, organizer) {
+  const key = `${dateISO}|${title_norm}|${start_time || 'null'}|${normalizeOrganizerKey(organizer || '')}`;
+  return djb2Hash(key);
+}
+
+async function alreadyExists(env, dateISO, title_norm, start_time, source_url, organizer, excludeId = null) {
+  // Check source URL first
+  if (source_url) {
+    try {
+      const stmt = excludeId != null
+        ? env.DB.prepare(`SELECT id FROM events WHERE source_url=? AND id!=? LIMIT 1`).bind(source_url, excludeId)
+        : env.DB.prepare(`SELECT id FROM events WHERE source_url=? LIMIT 1`).bind(source_url);
+      const r = await stmt.all();
+      if ((r.results || r || []).length) return true;
+    } catch { }
+  }
+
+  // Check event UID
+  const uid = buildEventUID(dateISO, title_norm, start_time, organizer);
+  try {
+    const stmt = excludeId != null
+      ? env.DB.prepare(`SELECT id FROM events WHERE event_uid=? AND id!=? LIMIT 1`).bind(uid, excludeId)
+      : env.DB.prepare(`SELECT id FROM events WHERE event_uid=? LIMIT 1`).bind(uid);
+    const r = await stmt.all();
+    if ((r.results || r || []).length) return true;
+  } catch { }
+
+  return false;
+}
+
+/* ================== Message handlers ================== */
+async function onMessage(msg, env) {
+  const chatId = msg.chat.id;
+  const messageId = msg.message_id;
+  
+  if (await isSeen(env, chatId, messageId)) return;
+  await markSeen(env, chatId, messageId);
+
+  const textRaw = (msg.text || msg.caption || "");
+  const text = normalizeText(textRaw);
+  const admins = getAdmins(env);
+  const isAdmin = admins.includes(String(chatId));
+  const activeEditSession = isAdmin ? await getEditSession(env, chatId) : null;
+
+  // Handle /start command
+  if (text.startsWith("/start")) {
+    if (isAdmin) {
+      await clearEditSession(env, chatId);
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: adminStartText(),
+        reply_markup: adminKeyboardEntry()
+      });
+    } else {
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "سلام! من اطلاعیه‌های شما را می‌گیرم و ذخیره می‌کنم. متن/اطلاعیه (یا کپشن عکس) را بفرستید."
+      });
+    }
+  }
+  
+  // Handle /wipe command (admin only)
+  if (text.startsWith("/wipe") && isAdmin) {
+    try {
+      await env.DB.prepare(`DELETE FROM events`).run();
+      await env.DB.prepare(`DELETE FROM seen`).run();
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "تمام رویدادها و کش پاک شد."
+      });
+    } catch (e) {
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "خطا در پاک کردن: " + e.message
+      });
+    }
+  }
+
+  if (isAdmin && text.startsWith("/cancel")) {
+    if (activeEditSession) {
+      await clearEditSession(env, chatId);
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "ویرایش لغو شد.",
+        reply_markup: adminKeyboardEditScope()
+      });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "ویرایشی در حال انجام نیست."
+      });
+    }
+    return;
+  }
+
+  if (activeEditSession) {
+    const parsedDateForEdit = parsePersianDate(text);
+    if (!parsedDateForEdit) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "برای ویرایش رویداد، لطفاً متن کامل رویداد را همراه با تاریخ ارسال کن."
+      });
+      return;
+    }
+
+    const gregorianEdit = toGregorian(parsedDateForEdit.jy, parsedDateForEdit.jm, parsedDateForEdit.jd);
+    const dateISOEdit = iso(gregorianEdit.gy, gregorianEdit.gm, gregorianEdit.gd);
+
+    const titleEdit = guessTitle(text);
+    const titleNormEdit = normalizeTitleKey(titleEdit);
+    const timeFaEdit = displayTimeFa(text);
+    const startMinsEdit = timeKeyForSort(text);
+    const locationEdit = guessLocation(text);
+    const sourceEdit = getSourceInfo(msg);
+    const organizerInfoEdit = decideOrganizer(text, sourceEdit);
+
+    const eventToUpdate = await getEventById(env, activeEditSession.event_id);
+    if (!eventToUpdate) {
+      await clearEditSession(env, chatId);
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "رویداد موردنظر برای ویرایش پیدا نشد."
+      });
+      return;
+    }
+
+    const hasDuplicate = await alreadyExists(env, dateISOEdit, titleNormEdit, startMinsEdit, sourceEdit.url, organizerInfoEdit.label, eventToUpdate.id);
+    if (hasDuplicate) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "رویدادی با همین مشخصات از قبل وجود دارد."
+      });
+      return;
+    }
+
+    const startTimeValueEdit = startMinsEdit === 24 * 60 + 59 ? null : startMinsEdit;
+    const organizerUrlEdit = organizerInfoEdit.url || eventToUpdate.organizer_url || null;
+    const sourceUrlEdit = sourceEdit.url || eventToUpdate.source_url || null;
+    const createdByEdit = msg.from?.id ?? eventToUpdate.created_by ?? null;
+
+    const updatedEvent = {
+      id: eventToUpdate.id,
+      date: dateISOEdit,
+      day: weekdayName(new Date(dateISOEdit).getDay()),
+      title: titleEdit,
+      title_norm: titleNormEdit,
+      time: timeFaEdit,
+      start_time: startTimeValueEdit,
+      location: locationEdit,
+      organizer: organizerInfoEdit.label,
+      organizer_url: organizerUrlEdit,
+      description: text,
+      recurring: eventToUpdate.recurring || 0,
+      end_date: eventToUpdate.end_date || null,
+      created_by: createdByEdit,
+      source_url: sourceUrlEdit,
+      event_uid: buildEventUID(dateISOEdit, titleNormEdit, startMinsEdit, organizerInfoEdit.label)
+    };
+
+    try {
+      await env.DB.prepare(`UPDATE events SET \"date\"=?, day=?, title=?, title_norm=?, time=?, start_time=?, location=?, organizer=?, organizer_url=?, description=?, recurring=?, end_date=?, created_by=?, source_url=?, event_uid=? WHERE id=?`).bind(
+        updatedEvent.date,
+        updatedEvent.day,
+        updatedEvent.title,
+        updatedEvent.title_norm,
+        updatedEvent.time,
+        updatedEvent.start_time,
+        updatedEvent.location,
+        updatedEvent.organizer,
+        updatedEvent.organizer_url,
+        updatedEvent.description,
+        updatedEvent.recurring,
+        updatedEvent.end_date,
+        updatedEvent.created_by,
+        updatedEvent.source_url,
+        updatedEvent.event_uid,
+        eventToUpdate.id
+      ).run();
+    } catch (e) {
+      console.error('Edit update error:', e);
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "خطا در به‌روزرسانی رویداد: " + e.message
+      });
+      return;
+    }
+
+    await clearEditSession(env, chatId);
+
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `✅ رویداد به‌روزرسانی شد:
+
+${formatEventSummaryForAdmin(updatedEvent)}`,
+      reply_markup: adminKeyboardEditScope(),
+      disable_web_page_preview: true
+    });
+
+    await broadcastExcept(env, `یک رویداد ویرایش شد:
+
+${formatEventSummaryForAdmin(updatedEvent)}`, adminKeyboardEntry(), chatId);
+
+    return;
+  }
+
+  // Parse date from text
+  const parsedDate = parsePersianDate(text);
+  if (!parsedDate) {
+    // If no date found, check if this looks like an announcement
+    if (text.length < 10) {
+      return; // Ignore very short messages
+    }
+    
+    // Check if it contains event-related keywords
+    const hasEventKeywords = /(سمینار|همایش|کارگاه|نشست|وبینار|مراسم|جلسه|دوره|کلاس|کنفرانس|مسابقه|آزمون|برنامه|ویژه)/.test(text);
+    
+    if (hasEventKeywords) {
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "لطفاً اطلاعیه را با تاریخ کامل بفرست (مثال: «سه‌شنبه ۱۴ شهریور» یا «1404/06/12»)."
+    });
+    } else {
+      return; // Ignore non-event messages
+    }
+  }
+
+  // Convert to Gregorian
+  const gregorian = toGregorian(parsedDate.jy, parsedDate.jm, parsedDate.jd);
+  const dateISO = iso(gregorian.gy, gregorian.gm, gregorian.gd);
+
+  // Extract event details
+  const title = guessTitle(text);
+  const title_norm = normalizeTitleKey(title);
+  const timeFa = displayTimeFa(text);
+  const startMins = timeKeyForSort(text);
+  const location = guessLocation(text);
+  
+  const source = getSourceInfo(msg);
+  const organizerInfo = decideOrganizer(text, source);
+
+  // Check for duplicates
+  if (await alreadyExists(env, dateISO, title_norm, startMins, source.url, organizerInfo.label)) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "این رویداد قبلاً ثبت شده بود."
+    });
+    return;
+  }
+
+  // Save event(s)
+  const eventsToSave = [];
+  
+  if (parsedDate.rec) {
+    // Create recurring events (3 weeks)
+    const baseDate = new Date(gregorian.gy, gregorian.gm - 1, gregorian.gd);
+    for (let week = 0; week < 3; week++) {
+      const eventDate = new Date(baseDate.getTime() + week * 7 * 86400000);
+      const eventDateISO = eventDate.toISOString().slice(0, 10);
+      const eventUID = buildEventUID(eventDateISO, title_norm, startMins, organizerInfo.label);
+      
+      eventsToSave.push({
+        date: eventDateISO,
+        day: weekdayName(eventDate.getDay()),
+        title,
+        title_norm,
+        time: timeFa,
+        start_time: startMins === 24 * 60 + 59 ? null : startMins,
+        location,
+        organizer: organizerInfo.label,
+        organizer_url: organizerInfo.url || null,
+        description: text,
+        recurring: 1,
+        created_by: msg.from?.id || null,
+        source_url: source.url || null,
+        event_uid: eventUID
+      });
+    }
+  } else {
+    // Single event
+    const baseEventDateISO = dateISO;
+    const baseEventUID = buildEventUID(baseEventDateISO, title_norm, startMins, organizerInfo.label);
+    eventsToSave.push({
+      date: baseEventDateISO,
+      day: weekdayName(new Date(baseEventDateISO).getDay()),
+      title,
+      title_norm,
+      time: timeFa,
+      start_time: startMins === 24 * 60 + 59 ? null : startMins,
+      location,
+      organizer: organizerInfo.label,
+      organizer_url: organizerInfo.url || null,
+      description: text,
+      recurring: 0,
+      created_by: msg.from?.id || null,
+      source_url: source.url || null,
+      event_uid: baseEventUID
+    });
+
+    const additionalDates = extractAdditionalDates(text, parsedDate) || [];
+    for (const extra of additionalDates) {
+      try {
+        const gregExtra = toGregorian(extra.jy, extra.jm, extra.jd);
+        const isoExtra = iso(gregExtra.gy, gregExtra.gm, gregExtra.gd);
+        const uidExtra = buildEventUID(isoExtra, title_norm, startMins, organizerInfo.label);
+        eventsToSave.push({
+          date: isoExtra,
+          day: weekdayName(new Date(isoExtra).getDay()),
+          title,
+          title_norm,
+          time: timeFa,
+          start_time: startMins === 24 * 60 + 59 ? null : startMins,
+          location,
+          organizer: organizerInfo.label,
+          organizer_url: organizerInfo.url || null,
+          description: text,
+          recurring: 0,
+          created_by: msg.from?.id || null,
+          source_url: source.url || null,
+          event_uid: uidExtra
+        });
+      } catch { }
+    }
+  }
+
+  // Insert events
+  for (const event of eventsToSave) {
+    try {
+      await env.DB.prepare(`INSERT OR IGNORE INTO events 
+        ("date","day","title","title_norm","time","start_time","location","organizer","organizer_url","description","recurring","end_date","created_by","source_url","event_uid")
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
+        event.date, event.day, event.title, event.title_norm, event.time,
+        event.start_time, event.location, event.organizer, event.organizer_url,
+        event.description, event.recurring, null, event.created_by,
+        event.source_url, event.event_uid
+      ).run();
+    } catch (e) {
+      console.error('Insert error:', e);
+    }
+  }
+
+  // Send confirmations
+  if (isAdmin) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "ادمین جان رویداد جدید ثبت شد.",
+      reply_markup: adminKeyboardEntry()
+    });
+    await broadcastExcept(env, "یک برنامهٔ جدید ثبت شد.", adminKeyboardEntry(), chatId);
+  } else {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "با تشکر از این‌که ما را قابل دانستید؛ رویداد ارسالی شما برای تیم رویداد جارچی‌باشی ارسال شد."
+    });
+    await broadcast(env, "یک برنامهٔ جدید ثبت شد.", adminKeyboardEntry());
+  }
+}
+
+async function onCallback(cb, env) {
+  const data = cb.data || "";
+  const chatId = cb.message?.chat?.id;
+  if (!chatId) return;
+
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+
+  if (data === "CMD_LIST") {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "از بین گزینه‌ها انتخاب کن:",
+      reply_markup: adminKeyboardGrouping()
+    });
+    return;
+  }
+
+  if (data === "CMD_EDIT") {
+    await clearEditSession(env, chatId);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "کدام رویداد را می‌خواهی ویرایش کنی؟",
+      reply_markup: adminKeyboardEditScope()
+    });
+    return;
+  }
+
+  if (data === "BACK_TO_ADMIN") {
+    await clearEditSession(env, chatId);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "منوی اصلی آماده است.",
+      reply_markup: adminKeyboardEntry()
+    });
+    return;
+  }
+
+  if (data === "BACK_TO_EDIT") {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "یکی از گزینه‌های ویرایش را انتخاب کن:",
+      reply_markup: adminKeyboardEditScope()
+    });
+    return;
+  }
+
+  if (data === "LIST_BY_DAY") {
+    const keyboard = await daysKeyboard(env);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "روزها:",
+      reply_markup: keyboard
+    });
+    return;
+  }
+
+  if (data === "EDIT_BY_DAY") {
+    const keyboard = await daysKeyboard(env, 'edit');
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "روز موردنظر برای ویرایش را انتخاب کن:",
+      reply_markup: keyboard
+    });
+    return;
+  }
+
+  if (data === "LIST_BY_ORG") {
+    const keyboard = await organizersKeyboard(env);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "برگزارکننده‌ها:",
+      reply_markup: keyboard
+    });
+    return;
+  }
+
+  if (data === "EDIT_BY_ORG") {
+    const keyboard = await organizersKeyboard(env, 'edit');
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "برگزارکننده موردنظر برای ویرایش را انتخاب کن:",
+      reply_markup: keyboard
+    });
+    return;
+  }
+
+  if (data.startsWith("EDIT_DAY::")) {
+    const date = data.slice(10);
+    const payload = await buildEditListByDay(env, date);
+    if (payload) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: payload.text,
+        reply_markup: payload.reply_markup
+      });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "رویدادی برای این روز پیدا نشد."
+      });
+    }
+    return;
+  }
+
+  if (data.startsWith("DAY::")) {
+    const date = data.slice(5);
+    const output = await renderDay(date, env);
+    if (output) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: output,
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "برای این روز برنامه‌ای نداریم."
+      });
+    }
+    return;
+  }
+
+    if (data.startsWith("EDIT_ORG::")) {
+    const hash = data.slice(10);
+    const payload = await buildEditListByOrganizer(env, hash);
+    if (payload) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: payload.text,
+        reply_markup: payload.reply_markup
+      });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "رویدادی برای این برگزارکننده پیدا نشد."
+      });
+    }
+    return;
+  }
+
+if (data.startsWith("ORG::")) {
+    const hash = data.slice(5);
+    const output = await renderByOrganizer(hash, env);
+    if (output) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: output,
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "برای این برگزارکننده برنامه‌ای یافت نشد."
+      });
+    }
+    return;
+  }
+
+    if (data.startsWith("EDIT_EVENT::")) {
+    const eventId = Number(data.slice(12));
+    if (!eventId) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "شناسه رویداد معتبر نیست."
+      });
+      return;
+    }
+
+    const event = await getEventById(env, eventId);
+    if (!event) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "رویداد موردنظر پیدا نشد یا حذف شده است."
+      });
+      return;
+    }
+
+    await setEditSession(env, chatId, eventId);
+    const summary = formatEventSummaryForAdmin(event);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `رویداد انتخاب شد:
+
+${summary}
+
+متن جدید رویداد را ارسال کن تا به‌روزرسانی شود.
+برای لغو /cancel را بفرست یا دکمهٔ زیر را انتخاب کن.`,
+      reply_markup: {
+        inline_keyboard: [[{ text: "❌ لغو ویرایش", callback_data: "CANCEL_EDIT" }]]
+      },
+      disable_web_page_preview: true
+    });
+    return;
+  }
+
+if (data === "CLEAR_MEMORY") {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "⚠️ آیا مطمئن هستید که می‌خواهید تمام حافظه ربات را پاک کنید؟\n\nاین عمل تمام رویدادها و کش را حذف خواهد کرد و قابل بازگشت نیست.",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "✅ بله، پاک کن", callback_data: "CONFIRM_CLEAR" }],
+          [{ text: "❌ خیر، لغو", callback_data: "CANCEL_CLEAR" }]
+        ]
+      }
+    });
+    return;
+  }
+
+  if (data === "CONFIRM_CLEAR") {
+    try {
+      await env.DB.prepare(`DELETE FROM events`).run();
+      await env.DB.prepare(`DELETE FROM seen`).run();
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "✅ حافظه ربات با موفقیت پاک شد.\n\nتمام رویدادها و کش حذف شدند.",
+        reply_markup: adminKeyboardEntry()
+      });
+    } catch (e) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "❌ خطا در پاک کردن حافظه: " + e.message,
+        reply_markup: adminKeyboardEntry()
+      });
+    }
+    return;
+  }
+
+  if (data === "CANCEL_CLEAR") {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "✅ عملیات لغو شد.",
+      reply_markup: adminKeyboardEntry()
+    });
+    return;
+  }
+
+  if (data === "CANCEL_EDIT") {
+    await clearEditSession(env, chatId);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "ویرایش لغو شد.",
+      reply_markup: adminKeyboardEditScope()
+    });
+    return;
+  }
+}
+
+/* ================== Admin keyboards ================== */
+async function daysKeyboard(env, mode = "view") {
+  const today = todayTehranISO();
+  let query;
+
+  if (mode === "edit") {
+    query = await env.DB.prepare(`SELECT DISTINCT "date" AS d FROM events ORDER BY "date" DESC LIMIT 120`).all();
+  } else {
+    query = await env.DB.prepare(`SELECT DISTINCT "date" AS d FROM events WHERE "date" >= ? ORDER BY "date" ASC LIMIT 60`).bind(today).all();
+  }
+
+  const days = (query.results || query || []).map(r => r.d);
+
+  if (!days.length) {
+    return { inline_keyboard: [[{ text: "فعلاً خالی", callback_data: "noop" }]] };
+  }
+
+  const prefix = mode === "edit" ? "EDIT_DAY::" : "DAY::";
+  const inline = days.map(d => [{
+    text: jLabel(d),
+    callback_data: `${prefix}${d}`
+  }]);
+
+  if (mode === "edit") {
+    inline.push([{ text: "⬅️ بازگشت به ویرایش", callback_data: "BACK_TO_EDIT" }]);
+  }
+
+  return {
+    inline_keyboard: inline
+  };
+}
+
+async function organizersKeyboard(env, mode = "view") {
+  const today = todayTehranISO();
+  let result;
+
+  if (mode === "edit") {
+    result = await env.DB.prepare(`SELECT DISTINCT organizer FROM events WHERE organizer IS NOT NULL AND organizer!='' ORDER BY organizer COLLATE NOCASE LIMIT 120`).all();
+  } else {
+    result = await env.DB.prepare(`SELECT DISTINCT organizer FROM events WHERE organizer IS NOT NULL AND organizer!='' AND "date" >= ? ORDER BY organizer LIMIT 80`).bind(today).all();
+  }
+
+  const organizers = (result.results || result || []).map(x => x.organizer).filter(Boolean);
+
+  if (!organizers.length) {
+    return { inline_keyboard: [[{ text: "فعلاً خالی", callback_data: "noop" }]] };
+  }
+
+  const prefix = mode === "edit" ? "EDIT_ORG::" : "ORG::";
+  const inline = organizers.map(org => [{
+    text: org,
+    callback_data: `${prefix}${hashStr(org)}`
+  }]);
+
+  if (mode === "edit") {
+    inline.push([{ text: "⬅️ بازگشت به ویرایش", callback_data: "BACK_TO_EDIT" }]);
+  }
+
+  return {
+    inline_keyboard: inline
+  };
+}
+
+function buildEditListText(header, events, options = {}) {
+  const { includeDate = false } = options;
+  const lines = [header.trim(), ""];
+
+  events.forEach((event, index) => {
+    const num = index + 1;
+    const title = event.title || "بدون عنوان";
+    lines.push(`#${num} ${title}`);
+
+    if (includeDate && event.date) {
+      lines.push(`   📅 ${jLabel(event.date)} (${event.date})`);
+    }
+    if (event.time) {
+      lines.push(`   ⏰ ${event.time}`);
+    }
+    if (event.location) {
+      lines.push(`   📍 ${event.location}`);
+    }
+    if (event.organizer) {
+      lines.push(`   👥 ${event.organizer}`);
+    }
+
+    lines.push("");
+  });
+
+  return lines.join("\n").trim();
+}
+
+async function buildEditListByDay(env, dateISO) {
+  try {
+    const result = await env.DB.prepare(`SELECT id,title,time,location,organizer FROM events WHERE \"date\"=? ORDER BY COALESCE(start_time, 99999) ASC, id ASC`).bind(dateISO).all();
+    const rows = (result.results || result || []);
+
+    if (!rows.length) return null;
+
+    const text = buildEditListText(`رویدادهای ${jLabel(dateISO)}`, rows);
+    const inline_keyboard = rows.map((event, idx) => [{
+      text: `#${idx + 1}`,
+      callback_data: `EDIT_EVENT::${event.id}`
+    }]);
+
+    inline_keyboard.push([{ text: "⬅️ انتخاب دوباره روز", callback_data: "EDIT_BY_DAY" }]);
+    inline_keyboard.push([{ text: "⬅️ بازگشت به ویرایش", callback_data: "BACK_TO_EDIT" }]);
+
+    return {
+      text,
+      reply_markup: { inline_keyboard }
+    };
+  } catch (e) {
+    console.error('Build edit list (day) error:', e);
+    return null;
+  }
+}
+
+async function resolveOrganizerByHash(env, hash) {
+  try {
+    const result = await env.DB.prepare(`SELECT DISTINCT organizer FROM events WHERE organizer IS NOT NULL AND organizer!=''`).all();
+    const organizers = (result.results || result || []).map(x => x.organizer).filter(Boolean);
+    return organizers.find(org => hashStr(org) === hash) || null;
+  } catch (e) {
+    console.error('Resolve organizer error:', e);
+    return null;
+  }
+}
+
+async function buildEditListByOrganizer(env, organizerHash) {
+  const organizerName = await resolveOrganizerByHash(env, organizerHash);
+  if (!organizerName) return null;
+
+  try {
+    const result = await env.DB.prepare(`SELECT id,date,title,time,location,organizer FROM events WHERE organizer=? ORDER BY \"date\" DESC, COALESCE(start_time, 99999) ASC, id ASC`).bind(organizerName).all();
+    const rows = (result.results || result || []);
+
+    if (!rows.length) return null;
+
+    const text = buildEditListText(`رویدادهای ${organizerName}`, rows, { includeDate: true });
+    const inline_keyboard = rows.map((event, idx) => [{
+      text: `#${idx + 1}`,
+      callback_data: `EDIT_EVENT::${event.id}`
+    }]);
+
+    inline_keyboard.push([{ text: "⬅️ انتخاب دوباره برگزارکننده", callback_data: "EDIT_BY_ORG" }]);
+    inline_keyboard.push([{ text: "⬅️ بازگشت به ویرایش", callback_data: "BACK_TO_EDIT" }]);
+
+    return {
+      text,
+      reply_markup: { inline_keyboard }
+    };
+  } catch (e) {
+    console.error('Build edit list (organizer) error:', e);
+    return null;
+  }
+}
+
+async function getEventById(env, eventId) {
+  try {
+    const result = await env.DB.prepare(`SELECT * FROM events WHERE id=? LIMIT 1`).bind(eventId).all();
+    const rows = result.results || result || [];
+    return rows[0] || null;
+  } catch (e) {
+    console.error('Load event error:', e);
+    return null;
+  }
+}
+
+function formatEventSummaryForAdmin(event) {
+  if (!event) return '';
+  const parts = [];
+  parts.push(`عنوان: ${event.title || 'بدون عنوان'}`);
+  parts.push(`تاریخ: ${jLabel(event.date)} (${event.date})`);
+  parts.push(`زمان: ${event.time || 'ساعت نامشخص'}`);
+  if (event.location) parts.push(`مکان: ${event.location}`);
+  if (event.organizer) parts.push(`برگزارکننده: ${event.organizer}`);
+  return parts.join("\n");
+}
+
+async function setEditSession(env, chatId, eventId) {
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await env.DB.prepare(`INSERT OR REPLACE INTO edit_sessions (chat_id,event_id,started_at) VALUES (?,?,?)`).bind(chatId, eventId, now).run();
+  } catch (e) {
+    console.error('Set edit session error:', e);
+  }
+}
+
+async function getEditSession(env, chatId) {
+  try {
+    const result = await env.DB.prepare(`SELECT event_id, started_at FROM edit_sessions WHERE chat_id=? LIMIT 1`).bind(chatId).all();
+    const rows = result.results || result || [];
+    return rows[0] || null;
+  } catch (e) {
+    console.error('Get edit session error:', e);
+    return null;
+  }
+}
+
+async function clearEditSession(env, chatId) {
+  try {
+    await env.DB.prepare(`DELETE FROM edit_sessions WHERE chat_id=?`).bind(chatId).run();
+  } catch (e) {
+    console.error('Clear edit session error:', e);
+  }
+}
+
+/* ================== Renderers ================== */
+async function renderDay(date, env) {
+  const result = await env.DB.prepare(`SELECT title,time,location,organizer,organizer_url,description,start_time FROM events WHERE "date"=? ORDER BY COALESCE(start_time, 99999) ASC, id ASC`).bind(date).all();
+  const rows = result.results || result || [];
+  
+  if (!rows.length) return "";
+  
+  let output = `<b>برنامه‌های ${htmlEscape(jLabel(date))}</b>\n\n`;
+  
+  for (const event of rows) {
+    const title = htmlEscape(event.title || "عنوان برنامه");
+    const time = htmlEscape(event.time || "ساعت نامشخص");
+    const location = htmlEscape(event.location || "مکان اعلام‌نشده");
+    const organizerLabel = htmlEscape(event.organizer || "برگزارکننده");
+    const organizer = event.organizer_url 
+      ? `<a href="${htmlEscape(event.organizer_url)}">${organizerLabel}</a>` 
+      : organizerLabel;
+
+    output += `📌 <b>${title}</b>\n`;
+    output += ` 🕒 ${time}\n`;
+    output += `📍 ${location}\n`;
+    output += `👥 ${organizer}\n\n`;
+  }
+  
+  return output.trim();
+}
+
+async function renderByOrganizer(hash, env) {
+  const today = todayTehranISO();
+  const organizersResult = await env.DB.prepare(`SELECT DISTINCT organizer FROM events WHERE organizer IS NOT NULL AND organizer!='' AND "date" >= ?`).bind(today).all();
+  const organizers = (organizersResult.results || organizersResult || []).map(x => x.organizer).filter(Boolean);
+  const organizerName = organizers.find(org => hashStr(org) === hash);
+  
+  if (!organizerName) return "";
+  
+  const result = await env.DB.prepare(`SELECT date,title,time,location,organizer,organizer_url,description,start_time FROM events WHERE organizer=? AND "date" >= ? ORDER BY "date" ASC, COALESCE(start_time,99999) ASC, id ASC`).bind(organizerName, today).all();
+  const rows = result.results || result || [];
+  
+  if (!rows.length) return "";
+  
+  let output = `<b>برنامه‌های ${htmlEscape(organizerName)}</b>\n\n`;
+  let lastDate = "";
+  
+  for (const event of rows) {
+    if (event.date !== lastDate) {
+      if (lastDate) output += "\n";
+      output += `📅 <b>${htmlEscape(jLabel(event.date))}</b>\n`;
+      lastDate = event.date;
+    }
+    
+    const title = htmlEscape(event.title || "عنوان برنامه");
+    const time = htmlEscape(event.time || "ساعت نامشخص");
+    const location = htmlEscape(event.location || "مکان اعلام‌نشده");
+    const organizer = event.organizer_url 
+      ? `<a href="${htmlEscape(event.organizer_url)}">${htmlEscape(event.organizer || "")}</a>`
+      : htmlEscape(event.organizer || "");
+    
+    output += `📌 <b>${title}</b>\n`;
+    output += ` 🕒 ${time}\n`;
+    output += `📍 ${location}\n`;
+    output += `👥 ${organizer}\n\n`;
+  }
+  
+  return output.trim();
+}
+
+/* ================== Broadcast helpers ================== */
+async function broadcast(env, text, reply_markup) {
+  const ids = getAdmins(env);
+  await Promise.all(
+    ids.map(id => 
+      tg(env, "sendMessage", {
+        chat_id: Number(id),
+        text,
+        reply_markup
+      }).catch(() => null)
+    )
+  );
+}
+
+async function broadcastExcept(env, text, reply_markup, excludeChatId) {
+  const ids = getAdmins(env).filter(id => String(id) !== String(excludeChatId));
+  await Promise.all(
+    ids.map(id => 
+      tg(env, "sendMessage", {
+        chat_id: Number(id),
+        text,
+        reply_markup
+      }).catch(() => null)
+    )
+  );
+}
